@@ -238,7 +238,7 @@ impl<'a> App<'a> {
         if let Some(&l) = found {
             self.top = l.saturating_sub(self.page_rows() / 3).min(self.max_top());
             let pos = m.iter().position(|&x| x == l).unwrap_or(0) + 1;
-            self.say(format!("«{q}»: {pos} di {}", m.len()));
+            self.say(format!("“{q}”: {pos} of {}", m.len()));
         }
     }
 

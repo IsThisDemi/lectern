@@ -2,7 +2,11 @@
 name = "lectern"
 version = "0.1.0"
 edition = "2024"
-description = "Read a Typst document in the terminal, as text that follows your edits."
+description = "Read a Typst document in the terminal while you write it"
+repository = "https://github.com/IsThisDemi/lectern"
+readme = "README.md"
+keywords = ["typst", "terminal", "reader", "tui"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 typst = "=0.15.1"
