@@ -402,7 +402,7 @@ impl<'a> Renderer<'a> {
                 }
                 let cols = ((width_pt / self.text_width) * w as f64).round() as usize;
                 let cols = cols.clamp(6, w).min(pixels.width() as usize * 2).max(6);
-                for line in half_blocks(pixels, cols) {
+                for line in quad_blocks(pixels, cols) {
                     let left = (w - cols) / 2;
                     let line = prefix(vec![Span::plain(" ".repeat(left))], line);
                     let line: Line = line
@@ -697,29 +697,64 @@ fn longest_word(blocks: &[Block]) -> usize {
     best
 }
 
-/// An image as colored half blocks: each cell shows two pixels, one above
-/// the other, so pixels are about square.
-fn half_blocks(img: &image::RgbaImage, cols: usize) -> Vec<Line> {
+/// An image drawn with quadrant blocks: each cell shows a 2×2 grid of
+/// pixels in two colors, picked to match the four pixels as closely as
+/// possible. Edges come out twice as sharp as with half blocks.
+fn quad_blocks(img: &image::RgbaImage, cols: usize) -> Vec<Line> {
     let (iw, ih) = (img.width().max(1) as f64, img.height().max(1) as f64);
+    // A cell is about twice as tall as wide: two columns of pixels and
+    // two rows of pixels per cell keep the image's proportions.
     let mut rows_px = ((cols as f64) * ih / iw).round().max(2.0) as u32;
     if rows_px % 2 == 1 {
         rows_px += 1;
     }
-    let small = image::imageops::resize(img, cols as u32, rows_px, image::imageops::FilterType::Triangle);
-    let px = |x: u32, y: u32| -> Rgb {
-        let p = small.get_pixel(x, y).0;
-        let a = p[3] as f64 / 255.0;
+    let w_px = (cols * 2) as u32;
+    let small = image::imageops::resize(img, w_px, rows_px, image::imageops::FilterType::Triangle);
+    let px = |x: u32, y: u32| -> [f32; 3] {
+        let p = small.get_pixel(x.min(w_px - 1), y.min(rows_px - 1)).0;
+        let a = p[3] as f32 / 255.0;
         // Transparent parts show the paper (white), like on the page.
-        let f = |c: u8| (c as f64 * a + 255.0 * (1.0 - a)).round() as u8;
-        Rgb(f(p[0]), f(p[1]), f(p[2]))
+        let f = |c: u8| c as f32 * a + 255.0 * (1.0 - a);
+        [f(p[0]), f(p[1]), f(p[2])]
     };
+    // Masks over (top left, top right, bottom left, bottom right).
+    const GLYPHS: [&str; 8] = [" ", "▘", "▝", "▀", "▖", "▌", "▞", "▛"];
     let mut out = Vec::new();
     for y in (0..rows_px).step_by(2) {
         let mut line: Line = Vec::new();
         for x in 0..cols as u32 {
-            let top = px(x, y);
-            let bottom = px(x, (y + 1).min(rows_px - 1));
-            push(&mut line, "▀", &Style { fg: Some(top), bg: Some(bottom), raw_color: true, ..Default::default() });
+            let q = [px(2 * x, y), px(2 * x + 1, y), px(2 * x, y + 1), px(2 * x + 1, y + 1)];
+            let mut best = (f32::MAX, 3usize, [0f32; 3], [0f32; 3]);
+            for mask in 1..8usize {
+                let (mut a, mut b, mut na, mut nb) = ([0f32; 3], [0f32; 3], 0f32, 0f32);
+                for (i, p) in q.iter().enumerate() {
+                    let (acc, n) = if mask & (1 << i) != 0 { (&mut a, &mut na) } else { (&mut b, &mut nb) };
+                    for c in 0..3 {
+                        acc[c] += p[c];
+                    }
+                    *n += 1.0;
+                }
+                for c in 0..3 {
+                    a[c] /= na.max(1.0);
+                    b[c] /= nb.max(1.0);
+                }
+                let mut err = 0.0;
+                for (i, p) in q.iter().enumerate() {
+                    let m = if mask & (1 << i) != 0 { &a } else { &b };
+                    err += (0..3).map(|c| (p[c] - m[c]).powi(2)).sum::<f32>();
+                }
+                // Half blocks win ties: they look the steadiest.
+                if mask == 3 {
+                    err *= 0.98;
+                }
+                if err < best.0 {
+                    best = (err, mask, a, b);
+                }
+            }
+            let rgb = |c: [f32; 3]| Rgb(c[0].round() as u8, c[1].round() as u8, c[2].round() as u8);
+            let (_, mask, fg, bg) = best;
+            let style = Style { fg: Some(rgb(fg)), bg: Some(rgb(bg)), raw_color: true, ..Default::default() };
+            push(&mut line, GLYPHS[mask], &style);
         }
         out.push(line);
     }

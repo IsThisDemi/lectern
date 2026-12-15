@@ -51,7 +51,7 @@ compiling, the last good version stays on screen and the error is one key away.
   numbered lists, tables and grids, boxes with a side bar or a border, code
   blocks with their syntax colors, figures and captions, page breaks.
 - 🖼️ **Images, and only images.** Pictures included in the document are drawn
-  with colored half blocks. Pages themselves are never turned into images:
+  with colored quadrant blocks, four pixels per character. Pages themselves are never turned into images:
   everything else is text you can search and resize.
 - 🔍 **Built for reading.** Jump between headings and pages, open the table of
   contents, search the whole document, narrow or widen the text column.
