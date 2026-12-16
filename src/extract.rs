@@ -93,6 +93,9 @@ struct Walker {
     stack: Vec<Open>,
     /// Text area per page: min and max x of the text.
     extents: Vec<(f64, f64)>,
+    /// Characters set at each text size (tenths of a point): the most used
+    /// one is the body text.
+    sizes: std::collections::HashMap<i64, usize>,
 }
 
 impl Walker {
@@ -167,6 +170,7 @@ impl Walker {
                         let e = &mut self.extents[page];
                         e.0 = e.0.min(leaf.x);
                         e.1 = e.1.max(leaf.x + leaf.width);
+                        *self.sizes.entry((leaf.size * 10.0).round() as i64).or_default() += leaf.text.chars().count();
                     }
                     self.add(Child::Text(leaf));
                 }
@@ -378,6 +382,7 @@ pub fn extract(doc: &PagedDocument) -> Doc {
         nodes: vec![Node { kind: Kind::Root, children: vec![], lines: 0 }],
         stack: vec![],
         extents: vec![(f64::MAX, f64::MIN); pages.len()],
+        sizes: Default::default(),
     };
     for (i, page) in pages.iter().enumerate() {
         if i > 0 {
@@ -397,7 +402,8 @@ pub fn extract(doc: &PagedDocument) -> Doc {
             if area > (e.1 - e.0) * 0.98 { area } else { e.1 - e.0 }
         })
         .fold(0.0, f64::max);
-    let cx = Ctx { nodes: &w.nodes, extents: &w.extents };
+    let body_size = w.sizes.iter().max_by_key(|(_, n)| **n).map_or(11.0, |(s, _)| *s as f64 / 10.0);
+    let cx = Ctx { nodes: &w.nodes, extents: &w.extents, body_size };
     let blocks = cx.blocks(0, None);
     Doc { blocks, pages: pages.len(), text_width: if text_width > 0.0 { text_width } else { 450.0 } }
 }
@@ -405,6 +411,8 @@ pub fn extract(doc: &PagedDocument) -> Doc {
 struct Ctx<'a> {
     nodes: &'a [Node],
     extents: &'a [(f64, f64)],
+    /// Size of the body text, in points.
+    body_size: f64,
 }
 
 /// A piece of inline content with its position, before lines are rebuilt.
@@ -834,10 +842,18 @@ impl<'a> Ctx<'a> {
             if lines.is_empty() {
                 continue;
             }
-            // Big bold text on its own: shown like a heading.
+            // Bold text on its own, larger than the body: a heading made by
+            // hand (a title, or a "Chapter 3" line set with #text), shown
+            // and listed in the contents like a real one.
             let size = g.iter().map(|p| p.size).fold(0.0, f64::max);
             let all_bold = g.iter().all(|p| p.spans.iter().all(|s| s.style.bold || s.text.trim().is_empty()));
-            let kind = if kind == TextKind::Para && all_bold && size >= 13.0 && lines.len() <= 2 { TextKind::Heading(0) } else { kind };
+            let kind = match kind {
+                TextKind::Para if all_bold && lines.len() <= 2 && size >= 13.0 => TextKind::Heading(0),
+                // Clearly larger: a section; a little larger: a part of one.
+                TextKind::Para if all_bold && lines.len() <= 2 && size >= self.body_size * 1.25 => TextKind::Heading(2),
+                TextKind::Para if all_bold && lines.len() <= 2 && size >= self.body_size * 1.15 => TextKind::Heading(3),
+                k => k,
+            };
             out.push(Block::Text { kind, lines, align });
         }
     }
