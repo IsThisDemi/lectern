@@ -1335,9 +1335,9 @@ version = "0.1.0"
 dependencies = [
  "comemo",
  "crossterm",
- "ecow",
  "image",
  "libc",
+ "serde_json",
  "typst",
  "typst-kit",
  "typst-layout",

@@ -1,12 +1,10 @@
 mod ansi;
-mod color;
 mod dump;
-mod extract;
-mod math;
-mod model;
 mod render;
 mod tui;
 mod world;
+
+use lectern::{color, extract};
 
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -64,6 +62,11 @@ fn parse() -> Result<Options, String> {
             "--dark" => light = Some(false),
             "--256" => truecolor = false,
             "--no-images" => images = false,
+            "--json" => {
+                let f = args.next().ok_or("--json needs a file")?;
+                json_file(&f);
+                std::process::exit(0);
+            }
             "--dump" => {
                 let f = args.next().ok_or("--dump needs a file")?;
                 dump_file(&f);
@@ -86,6 +89,16 @@ fn parse() -> Result<Options, String> {
         }
     }
     Ok(Options { file, root, width: width.max(20), print, plain, light, truecolor, images })
+}
+
+/// The document as JSON, as other readers (the watch) receive it.
+fn json_file(f: &str) {
+    let file = std::fs::canonicalize(f).unwrap();
+    let root = file.parent().unwrap().to_path_buf();
+    let mut world = world::LecternWorld::new(&root, &file).unwrap();
+    if let Some(doc) = world.compile().document {
+        println!("{}", lectern::json::export(&extract::extract(&doc)));
+    }
 }
 
 fn dump_file(f: &str) {

@@ -6,8 +6,8 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::color::{Theme, mix};
-use crate::model::{Align, Block, Doc, Line, ListItem, Rgb, Span, Style, TableCell, TextKind};
+use lectern::color::{Theme, mix};
+use lectern::model::{Align, Block, Doc, Line, ListItem, Rgb, Span, Style, TableCell, TextKind};
 
 pub struct Anchor {
     pub line: usize,
@@ -302,7 +302,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 if let TextKind::Heading(level) = kind {
-                    let title = lines.iter().map(|l| crate::model::line_text(l)).collect::<Vec<_>>().join(" ");
+                    let title = lines.iter().map(|l| lectern::model::line_text(l)).collect::<Vec<_>>().join(" ");
                     r.headings.push(Anchor { line: 0, level: *level, title: title.trim().to_string() });
                 }
                 let underline = matches!(kind, TextKind::Heading(1));

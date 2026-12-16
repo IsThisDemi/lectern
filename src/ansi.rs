@@ -1,7 +1,7 @@
 //! Lines to terminal escape sequences.
 
-use crate::color::{Theme, ansi256};
-use crate::model::{Rgb, Span};
+use lectern::color::{Theme, ansi256};
+use lectern::model::{Rgb, Span};
 
 fn color(out: &mut String, c: Rgb, fg: bool, theme: &Theme) {
     let base = if fg { 38 } else { 48 };

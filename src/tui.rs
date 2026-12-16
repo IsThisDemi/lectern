@@ -9,11 +9,12 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, execute, terminal};
 
-use crate::color::{Theme, mix};
-use crate::model::{Doc, Line, Rgb, Span, Style};
+use lectern::color::{Theme, mix};
+use lectern::model::{Doc, Line, Rgb, Span, Style};
 use crate::render::{self, Rendered, Renderer, line_width, width};
 use crate::world::LecternWorld;
-use crate::{Options, ansi, extract};
+use crate::{Options, ansi};
+use lectern::extract;
 
 // ------------------------------------------------------------------ compiling in the background
 
@@ -217,7 +218,7 @@ impl<'a> App<'a> {
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, l)| find_all(&lower(&crate::model::line_text(l)), &q).next().is_some())
+            .filter(|(_, l)| find_all(&lower(&lectern::model::line_text(l)), &q).next().is_some())
             .map(|(i, _)| i)
             .collect()
     }
@@ -503,7 +504,7 @@ impl<'a> App<'a> {
         let mut line: Line = left;
         let lw = line_width(&line);
         if lw > self.cols {
-            let text = truncate(&crate::model::line_text(&line), self.cols);
+            let text = truncate(&lectern::model::line_text(&line), self.cols);
             line = vec![Span::new(text, base.clone())];
         }
         let used = line_width(&line) + line_width(&right);
@@ -630,7 +631,7 @@ fn overlay(screen: &mut [Line], theme: &Theme, title: &str, body: &[Line], w: us
     for l in body.iter().take(h.saturating_sub(2)) {
         let mut l = l.clone();
         if line_width(&l) > inner {
-            let text = truncate(&crate::model::line_text(&l), inner);
+            let text = truncate(&lectern::model::line_text(&l), inner);
             l = vec![Span::new(text, l.first().map(|s| s.style.clone()).unwrap_or_default())];
         }
         let mut row = vec![Span::new("│ ", border.clone())];
@@ -706,7 +707,7 @@ fn find_all<'b>(hay: &'b [char], needle: &'b [char]) -> impl Iterator<Item = usi
 
 /// Marks the matches of the search in a line.
 fn highlight(line: &[Span], q: &[char]) -> Line {
-    let hay = lower(&crate::model::line_text(line));
+    let hay = lower(&lectern::model::line_text(line));
     let mut marked = vec![false; hay.len()];
     let starts: Vec<usize> = find_all(&hay, q).collect();
     if starts.is_empty() {
@@ -745,7 +746,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
     let bg = if opts.light.is_none() { query_background() } else { None };
     let dark = match opts.light {
         Some(light) => !light,
-        None => bg.map(|c| crate::color::luminance(c) < 0.35).unwrap_or(true),
+        None => bg.map(|c| lectern::color::luminance(c) < 0.35).unwrap_or(true),
     };
     let mut theme = Theme::new(dark, opts.truecolor, !opts.plain);
     if let Some(bg) = bg {

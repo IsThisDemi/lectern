@@ -1,0 +1,13 @@
+//! Lectern's engine: a compiled Typst document rebuilt as blocks of styled
+//! text (paragraphs, headings, lists, tables, boxes, code, formulas laid out
+//! in two dimensions), independent of any screen.
+
+pub mod color;
+pub mod extract;
+mod math;
+pub mod model;
+
+#[cfg(feature = "json")]
+pub mod json;
+
+pub use extract::extract;

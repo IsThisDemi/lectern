@@ -8,17 +8,33 @@ readme = "README.md"
 keywords = ["typst", "terminal", "reader", "tui"]
 categories = ["command-line-utilities"]
 
+[lib]
+name = "lectern"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lectern"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The terminal reader.
+cli = ["json", "dep:typst-kit", "dep:comemo", "dep:crossterm", "dep:libc"]
+# A JSON export of documents, for other apps.
+json = ["dep:serde_json"]
+
 [dependencies]
 typst = "=0.15.1"
 typst-layout = "=0.15.1"
-typst-kit = { version = "=0.15.1", features = ["embedded-fonts", "scan-fonts", "datetime", "system-packages", "system-downloader", "watcher", "emit-diagnostics", "system-files"] }
-comemo = "*"
-ecow = "0.2"
-crossterm = "0.29"
-libc = "0.2"
 unicode-width = "0.2"
 unicode-segmentation = "1"
 image = { version = "0.25.5", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde_json = { version = "1", optional = true }
+typst-kit = { version = "=0.15.1", optional = true, features = ["embedded-fonts", "scan-fonts", "datetime", "system-packages", "system-downloader", "watcher", "emit-diagnostics", "system-files"] }
+comemo = { version = "*", optional = true }
+crossterm = { version = "0.29", optional = true }
+libc = { version = "0.2", optional = true }
 
 [profile.release]
 opt-level = 3
