@@ -7,7 +7,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use lectern::color::{Theme, mix};
-use lectern::model::{Align, Block, Doc, Line, ListItem, Rgb, Span, Style, TableCell, TextKind};
+use lectern::model::{Align, Block, Doc, Line, ListItem, Rgb, Span, Src, Style, TableCell, TextKind};
+use lectern::pagetext::{is_visible, visible_units};
 
 pub struct Anchor {
     pub line: usize,
@@ -54,13 +55,40 @@ pub fn line_width(l: &[Span]) -> usize {
 }
 
 fn push(line: &mut Line, text: &str, style: &Style) {
+    push_src(line, text, style, None);
+}
+
+/// Adds text to a line, joined to the last span when it looks the same and
+/// continues its place in the page text.
+pub fn push_src(line: &mut Line, text: &str, style: &Style, src: Option<Src>) {
     if text.is_empty() {
         return;
     }
-    match line.last_mut() {
-        Some(last) if &last.style == style => last.text.push_str(text),
-        _ => line.push(Span::new(text, style.clone())),
+    if let Some(last) = line.last_mut() {
+        if &last.style == style {
+            let blank = |t: &str| !t.chars().any(is_visible);
+            let joined = match (last.src, src) {
+                (None, None) => Some(None),
+                (Some(a), None) if blank(text) => Some(Some(a)),
+                (None, Some(b)) if blank(&last.text) => Some(Some(b)),
+                (Some(a), Some(b)) if !a.exact && a == b => Some(Some(a)),
+                (Some(a), Some(b)) if a.exact && b.exact && a.page == b.page && a.start + visible_units(&last.text) as u32 == b.start => {
+                    Some(Some(Src { len: (visible_units(&last.text) + visible_units(text)) as u32, ..a }))
+                }
+                _ => None,
+            };
+            if let Some(src) = joined {
+                last.text.push_str(text);
+                last.src = src;
+                return;
+            }
+        }
     }
+    line.push(Span::new(text, style.clone()).with_src(src));
+}
+
+fn push_span(line: &mut Line, s: &Span) {
+    push_src(line, &s.text, &s.style, s.src);
 }
 
 fn pad_to(mut line: Line, w: usize, bg: Option<Rgb>) -> Line {
@@ -87,22 +115,23 @@ struct Tok {
 
 fn tokens(line: &[Span]) -> Vec<Tok> {
     let mut toks: Vec<Tok> = Vec::new();
-    let word = |toks: &mut Vec<Tok>, text: &str, style: &Style| {
+    let word = |toks: &mut Vec<Tok>, text: &str, style: &Style, src: Option<Src>| {
         match toks.last_mut() {
             Some(t) if !t.space => {
-                push(&mut t.spans, text, style);
+                push_src(&mut t.spans, text, style, src);
                 t.width += width(text);
             }
-            _ => toks.push(Tok { spans: vec![Span::new(text, style.clone())], width: width(text), space: false }),
+            _ => toks.push(Tok { spans: vec![Span::new(text, style.clone()).with_src(src)], width: width(text), space: false }),
         }
     };
     for span in line {
         if span.style.math {
-            word(&mut toks, &span.text, &span.style);
+            word(&mut toks, &span.text, &span.style, span.src);
             continue;
         }
         let mut rest = span.text.as_str();
         while !rest.is_empty() {
+            let src = span.src.map(|s| s.after(&span.text[..span.text.len() - rest.len()]));
             let ws = rest.chars().next().unwrap().is_whitespace();
             let end = rest.find(|c: char| c.is_whitespace() != ws).unwrap_or(rest.len());
             let (part, tail) = rest.split_at(end);
@@ -111,7 +140,7 @@ fn tokens(line: &[Span]) -> Vec<Tok> {
                     toks.push(Tok { spans: vec![Span::new(" ", Style { bg: span.style.bg, ..Default::default() })], width: 1, space: true });
                 }
             } else {
-                word(&mut toks, part, &span.style);
+                word(&mut toks, part, &span.style, src);
             }
             rest = tail;
         }
@@ -141,7 +170,7 @@ pub fn wrap(line: &[Span], w: usize, indent: usize) -> Vec<Line> {
                 cur_w += 1;
             }
             for s in &tok.spans {
-                push(&mut cur, &s.text, &s.style);
+                push_span(&mut cur, s);
             }
             cur_w += tok.width;
             continue;
@@ -158,21 +187,21 @@ pub fn wrap(line: &[Span], w: usize, indent: usize) -> Vec<Line> {
         }
         if cur_w + tok.width <= w {
             for s in &tok.spans {
-                push(&mut cur, &s.text, &s.style);
+                push_span(&mut cur, s);
             }
             cur_w += tok.width;
             continue;
         }
         // Longer than a line: cut anywhere.
         for s in &tok.spans {
-            for g in s.text.graphemes(true) {
+            for (i, g) in s.text.grapheme_indices(true) {
                 let gw = width(g);
                 if cur_w + gw > w {
                     out.push(std::mem::take(&mut cur));
                     cur.push(Span::plain(" ".repeat(indent)));
                     cur_w = indent;
                 }
-                push(&mut cur, g, &s.style);
+                push_src(&mut cur, g, &s.style, s.src.map(|src| src.after(&s.text[..i])));
                 cur_w += gw;
             }
         }
@@ -226,7 +255,7 @@ impl<'a> Renderer<'a> {
         let mut out: Line = Vec::new();
         for s in line {
             let st = self.resolve(&s.style, under);
-            push(&mut out, &s.text, &st);
+            push_src(&mut out, &s.text, &st, s.src);
         }
         out
     }
@@ -657,13 +686,13 @@ fn hard_wrap(line: &[Span], w: usize) -> Vec<Line> {
     let mut out = vec![Vec::new()];
     let mut cur = 0;
     for s in line {
-        for g in s.text.graphemes(true) {
+        for (i, g) in s.text.grapheme_indices(true) {
             let gw = width(g);
             if cur + gw > w {
                 out.push(vec![Span::plain("  ")]);
                 cur = 2;
             }
-            push(out.last_mut().unwrap(), g, &s.style);
+            push_src(out.last_mut().unwrap(), g, &s.style, s.src.map(|src| src.after(&s.text[..i])));
             cur += gw;
         }
     }

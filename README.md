@@ -73,6 +73,29 @@ compiling, the last good version stays on screen and the error is one key away.
   <img src="docs/search.png" width="560" alt="Search results highlighted in the text and in a code block">
 </p>
 
+## Highlights and notes, shared with Postilla
+
+Select text with the keyboard (`v`) or by dragging the mouse, then highlight it
+in one of six colors or write a note on it. `a` lists every highlight and note
+in reading order: jump to one, change its color, edit or remove it.
+
+They are saved next to the document, in `notes.postilla.json`, the same file
+[Postilla](https://github.com/IsThisDemi/postilla) uses on iPad, iPhone and Mac.
+Both apps find annotated text the same way, so a highlight made in one shows
+up in the other on the same words, and still does after you edit the text.
+Each app changes only the annotations you touch: if the other one saved
+something meanwhile, it is kept, and an open Lectern redraws as soon as the
+file changes. Handwriting from the Apple Pencil can't be drawn in a terminal;
+a ✎ in the margin shows where it is.
+
+<p align="center">
+  <img src="docs/annotations.png" width="760" alt="Lectern with highlights in four colors, a note marked in the margin and a few words being selected">
+</p>
+
+`e` opens the source in your editor (`$VISUAL` or `$EDITOR`, otherwise
+`nano`) at the line you are reading; when you save and quit, Lectern is back
+with the document updated.
+
 ## Install
 
 You need [Rust](https://rustup.rs). Then:
@@ -95,11 +118,14 @@ Fonts come from your system and from the folder of the document; packages from
 | `]` `[` | next, previous heading |
 | `}` `{` | next, previous page |
 | `o` | table of contents |
+| `v` | select text, then `⏎` highlight, `1`–`6` color, `n` note, `x` remove |
+| `a` | highlights and notes |
+| `e` | edit the source at this point |
 | `/` `n` `N` | search, next, previous match |
 | `w` `+` `-` | text width |
 | `t` | light or dark theme |
 | `i` | show or hide images |
-| `e` | compile errors |
+| `E` | compile errors |
 | `r` | recompile now |
 | `?` | all keys |
 | `q` | quit |
@@ -134,8 +160,13 @@ characters.
 Terminal.app, iTerm2, Ghostty, kitty, WezTerm, Alacritty, the VS Code
 terminal. `--256` is there for the others.
 
-**Can I edit in it?** No, Lectern only reads. Keep your editor of choice in the
-next pane.
+**Can I edit in it?** Press `e` to edit the source in your own editor at the
+line on screen, or keep the editor in the next pane: either way Lectern
+updates when you save.
+
+**Can I still select text to copy it?** Lectern uses the mouse to select text
+to annotate. Hold Option (macOS) or Shift (most other terminals) while dragging
+to select it the usual way.
 
 **Why "Lectern"?** A lectern is the stand you rest a book on while you read
 from it.

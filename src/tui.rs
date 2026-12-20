@@ -6,13 +6,17 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::ops::Range;
+
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::{cursor, execute, terminal};
 
+use lectern::annotations::{self, COLORS, Change, color_rgb};
 use lectern::color::{Theme, mix};
 use lectern::model::{Doc, Line, Rgb, Span, Style};
+use crate::marks::{self, Marks};
 use crate::render::{self, Rendered, Renderer, line_width, width};
-use crate::world::LecternWorld;
+use crate::world::{LecternWorld, SourceMap};
 use crate::{Options, ansi};
 use lectern::extract;
 
@@ -22,6 +26,7 @@ struct Update {
     doc: Option<Doc>,
     errors: Vec<String>,
     millis: f64,
+    sources: Option<SourceMap>,
 }
 
 fn worker(opts: &Options, updates: Sender<Update>, reload: Receiver<()>) -> Result<(), String> {
@@ -42,7 +47,8 @@ fn worker(opts: &Options, updates: Sender<Update>, reload: Receiver<()>) -> Resu
                     })
                     .collect();
                 let doc = out.document.as_ref().map(extract::extract);
-                if updates.send(Update { doc, errors, millis: out.millis }).is_err() {
+                let sources = out.document.as_ref().map(|d| world.source_map(d));
+                if updates.send(Update { doc, errors, millis: out.millis, sources }).is_err() {
                     return;
                 }
                 let mut deps = world.dependencies();
@@ -131,6 +137,59 @@ enum Mode {
     Outline(usize),
     Help,
     Errors,
+    /// Choosing text to annotate (the selection is in `App::sel`).
+    Select,
+    /// Writing a note.
+    Note { target: NoteTarget, input: String },
+    /// The list of annotations: the one chosen, and the list.
+    Marks { sel: usize, items: Vec<Item> },
+}
+
+enum NoteTarget {
+    New(Vec<(usize, Range<usize>)>),
+    Edit(String),
+}
+
+/// An annotation in the list: its index and the text it covers.
+struct Item {
+    index: usize,
+    excerpt: String,
+}
+
+/// A word (or, with the mouse, a character) on a line of the view, as cells.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Spot {
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Selected text: from where it started to the cursor. Without a start,
+/// just the word at the cursor.
+#[derive(Clone, Copy)]
+struct Sel {
+    anchor: Option<Spot>,
+    cursor: Spot,
+}
+
+impl Sel {
+    /// First and last cell, as (line, cell).
+    fn bounds(&self) -> ((usize, usize), (usize, usize)) {
+        let c = self.cursor;
+        match self.anchor {
+            None => ((c.line, c.start), (c.line, c.end)),
+            Some(a) => ((a.line, a.start).min((c.line, c.start)), (a.line, a.end).max((c.line, c.end))),
+        }
+    }
+
+    /// The cells selected on `line`.
+    fn on(&self, line: usize) -> Option<(usize, usize)> {
+        let ((l0, c0), (l1, c1)) = self.bounds();
+        if line < l0 || line > l1 {
+            return None;
+        }
+        Some((if line == l0 { c0 } else { 0 }, if line == l1 { c1 } else { usize::MAX }))
+    }
 }
 
 struct App<'a> {
@@ -151,6 +210,17 @@ struct App<'a> {
     search: Option<String>,
     note: Option<(String, Instant)>,
     images: bool,
+    marks: Marks,
+    sources: SourceMap,
+    /// Highlight color, as Postilla names it.
+    color: String,
+    sel: Option<Sel>,
+    /// Where the mouse button went down.
+    pressed: Option<Spot>,
+    /// File and line to open in the editor.
+    edit: Option<(PathBuf, u32)>,
+    /// Page text each line of the view shows: page and lowest and highest unit.
+    line_text: Vec<Option<(u32, u32, u32)>>,
 }
 
 const CAPS: [usize; 4] = [72, 96, 120, 10_000];
@@ -189,6 +259,30 @@ impl<'a> App<'a> {
         }
         self.laid_out = w;
         self.top = self.top.min(self.max_top());
+        self.line_text = self
+            .view
+            .lines
+            .iter()
+            .map(|l| {
+                let mut out: Option<(u32, u32, u32)> = None;
+                for s in l {
+                    let Some(src) = s.src else { continue };
+                    let end = if src.exact { src.start + lectern::pagetext::visible_units(&s.text) as u32 } else { src.end() };
+                    out = match out {
+                        None => Some((src.page, src.start, end)),
+                        Some((p, lo, hi)) if p == src.page => Some((p, lo.min(src.start), hi.max(end))),
+                        o => o,
+                    };
+                }
+                out
+            })
+            .collect();
+        if self.sel.is_some() {
+            self.sel = None;
+            if matches!(self.mode, Mode::Select) {
+                self.mode = Mode::Read;
+            }
+        }
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -286,6 +380,18 @@ impl<'a> App<'a> {
             return Some(false);
         }
         let page = self.page_rows() as isize;
+        if matches!(self.mode, Mode::Select) {
+            self.select_key(k);
+            return Some(true);
+        }
+        if matches!(self.mode, Mode::Note { .. }) {
+            self.note_key(k);
+            return Some(true);
+        }
+        if matches!(self.mode, Mode::Marks { .. }) {
+            self.marks_key(k);
+            return Some(true);
+        }
         match &mut self.mode {
             Mode::Search(input) => {
                 match k.code {
@@ -336,7 +442,7 @@ impl<'a> App<'a> {
                 self.mode = Mode::Read;
                 return Some(true);
             }
-            Mode::Read => {}
+            Mode::Read | Mode::Select | Mode::Note { .. } | Mode::Marks { .. } => {}
         }
         match k.code {
             KeyCode::Char('q') => return Some(false),
@@ -366,7 +472,10 @@ impl<'a> App<'a> {
                 }
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('e') => {
+            KeyCode::Char('v') => self.start_selecting(),
+            KeyCode::Char('a') => self.open_marks(None),
+            KeyCode::Char('e') => self.edit_source(),
+            KeyCode::Char('E') => {
                 if self.errors.is_empty() {
                     self.say("No errors");
                 } else {
@@ -397,6 +506,438 @@ impl<'a> App<'a> {
         Some(true)
     }
 
+    fn select_key(&mut self, k: KeyEvent) {
+        let Some(mut sel) = self.sel else {
+            self.mode = Mode::Read;
+            return;
+        };
+        let moved = match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => return self.done_selecting(),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('w') => self.next_word(sel.cursor, true),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('b') => self.next_word(sel.cursor, false),
+            KeyCode::Down | KeyCode::Char('j') => self.word_below(sel.cursor, true),
+            KeyCode::Up | KeyCode::Char('k') => self.word_below(sel.cursor, false),
+            KeyCode::Char('0') | KeyCode::Home => {
+                marks::words(&self.cells(sel.cursor.line)).first().map(|&(start, end)| Spot { line: sel.cursor.line, start, end })
+            }
+            KeyCode::Char('$') | KeyCode::End => {
+                marks::words(&self.cells(sel.cursor.line)).last().map(|&(start, end)| Spot { line: sel.cursor.line, start, end })
+            }
+            KeyCode::Char('v') | KeyCode::Char(' ') => {
+                sel.anchor = if sel.anchor.is_some() && k.code == KeyCode::Char(' ') { None } else { Some(sel.cursor) };
+                self.sel = Some(sel);
+                return;
+            }
+            KeyCode::Enter => return self.highlight(&self.color.clone()),
+            KeyCode::Char(c @ '1'..='6') => return self.highlight(COLORS[c as usize - '1' as usize]),
+            KeyCode::Char('n') => return self.note(),
+            KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => return self.remove(),
+            KeyCode::Char('e') => return self.edit_source(),
+            _ => return,
+        };
+        if let Some(spot) = moved {
+            sel.cursor = spot;
+            self.sel = Some(sel);
+            self.reveal(spot.line);
+        }
+    }
+
+    fn note_key(&mut self, k: KeyEvent) {
+        let Mode::Note { input, .. } = &mut self.mode else { return };
+        let newline = k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+        match k.code {
+            KeyCode::Esc => self.mode = Mode::Read,
+            KeyCode::Enter if newline => input.push('\n'),
+            KeyCode::Char('j') if k.modifiers.contains(KeyModifiers::CONTROL) => input.push('\n'),
+            KeyCode::Enter => {
+                let Mode::Note { target, input } = std::mem::replace(&mut self.mode, Mode::Read) else { return };
+                self.save_note(target, input.trim_end().to_string());
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => input.push(c),
+            _ => {}
+        }
+    }
+
+    fn marks_key(&mut self, k: KeyEvent) {
+        let Mode::Marks { sel, items } = &mut self.mode else { return };
+        let n = items.len();
+        let current = items.get(*sel).map(|it| it.index);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('q') => self.mode = Mode::Read,
+            KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+            KeyCode::Home | KeyCode::Char('g') => *sel = 0,
+            KeyCode::End | KeyCode::Char('G') => *sel = n.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *sel = (*sel + 8).min(n.saturating_sub(1)),
+            KeyCode::PageUp | KeyCode::Char('b') => *sel = sel.saturating_sub(8),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                self.mode = Mode::Read;
+                if let Some(i) = current {
+                    self.jump_to(i);
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('e') => {
+                if let Some(i) = current {
+                    let a = &self.marks.list[i];
+                    self.mode = Mode::Note { target: NoteTarget::Edit(a.id.clone()), input: a.body.clone() };
+                }
+            }
+            KeyCode::Char(c @ '1'..='6') => {
+                if let Some(i) = current {
+                    self.recolor(i, COLORS[c as usize - '1' as usize]);
+                    self.open_marks(Some(i));
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(i) = current {
+                    let id = self.marks.list[i].id.clone();
+                    let keep = *sel;
+                    self.save(&Change { removed: vec![id], saved: vec![] }, "Removed");
+                    if self.marks.list.is_empty() {
+                        self.mode = Mode::Read;
+                    } else {
+                        self.open_marks(None);
+                        if let Mode::Marks { sel, items } = &mut self.mode {
+                            *sel = keep.min(items.len() - 1);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ annotations
+
+    fn cells(&self, line: usize) -> Vec<marks::Cell> {
+        self.view.lines.get(line).map(marks::cells).unwrap_or_default()
+    }
+
+    /// The word on `line` closest to column `col`.
+    fn word_near(&self, line: usize, col: usize) -> Option<Spot> {
+        let cells = self.cells(line);
+        marks::words(&cells)
+            .into_iter()
+            .min_by_key(|&(a, b)| if col < cells[a].col { cells[a].col - col } else { col.saturating_sub(cells[b].col) })
+            .map(|(start, end)| Spot { line, start, end })
+    }
+
+    /// The next (or previous) word in reading order.
+    fn next_word(&self, from: Spot, forward: bool) -> Option<Spot> {
+        let here = marks::words(&self.cells(from.line));
+        let found = if forward {
+            here.iter().find(|w| w.0 > from.end).copied()
+        } else {
+            here.iter().rev().find(|w| w.1 < from.start).copied()
+        };
+        if let Some((start, end)) = found {
+            return Some(Spot { line: from.line, start, end });
+        }
+        let mut line = from.line;
+        loop {
+            line = if forward { line + 1 } else { line.checked_sub(1)? };
+            if line >= self.view.lines.len() {
+                return None;
+            }
+            let w = marks::words(&self.cells(line));
+            let pick = if forward { w.first() } else { w.last() };
+            if let Some(&(start, end)) = pick {
+                return Some(Spot { line, start, end });
+            }
+        }
+    }
+
+    /// The word in the next (or previous) line with text, below (or above) this one.
+    fn word_below(&self, from: Spot, down: bool) -> Option<Spot> {
+        let col = self.cells(from.line).get(from.start).map(|c| c.col).unwrap_or(0);
+        let mut line = from.line;
+        loop {
+            line = if down { line + 1 } else { line.checked_sub(1)? };
+            if line >= self.view.lines.len() {
+                return None;
+            }
+            if let Some(s) = self.word_near(line, col) {
+                return Some(s);
+            }
+        }
+    }
+
+    /// Scrolls so that `line` is on screen.
+    fn reveal(&mut self, line: usize) {
+        let rows = self.page_rows();
+        if line < self.top {
+            self.top = line.saturating_sub(2);
+        } else if line + 2 >= self.top + rows {
+            self.top = (line + 3).saturating_sub(rows).min(self.max_top());
+        }
+    }
+
+    /// Starts choosing text, at the first word on screen.
+    fn start_selecting(&mut self) {
+        let rows = self.page_rows();
+        let spot = (self.top..(self.top + rows).min(self.view.lines.len())).find_map(|l| {
+            marks::words(&self.cells(l)).first().map(|&(start, end)| Spot { line: l, start, end })
+        });
+        match spot {
+            Some(cursor) => {
+                self.sel = Some(Sel { anchor: None, cursor });
+                self.mode = Mode::Select;
+            }
+            None => self.say("No text on screen to select"),
+        }
+    }
+
+    /// What the selection covers in the page text, per page.
+    fn selected(&self) -> Vec<(usize, Range<usize>)> {
+        let mut out = Vec::new();
+        let Some(sel) = self.sel else { return out };
+        let ((l0, _), (l1, _)) = sel.bounds();
+        for line in l0..=l1 {
+            if let Some((a, b)) = sel.on(line) {
+                let cells = self.cells(line);
+                if !cells.is_empty() {
+                    marks::ranges(&cells, a, b.min(cells.len() - 1), &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn done_selecting(&mut self) {
+        self.sel = None;
+        self.mode = Mode::Read;
+    }
+
+    fn save(&mut self, change: &Change, done: &str) {
+        let Some(doc) = &self.doc else { return };
+        match self.marks.apply(change, doc) {
+            Ok(()) => self.say(done),
+            Err(e) => self.say(format!("Not saved: {e}")),
+        }
+    }
+
+    /// Highlights the selection.
+    fn highlight(&mut self, color: &str) {
+        let ranges = self.selected();
+        self.done_selecting();
+        let Some(doc) = &self.doc else { return };
+        if ranges.is_empty() {
+            return self.say("Nothing selected");
+        }
+        self.color = color.to_string();
+        let (change, _) = annotations::annotate(&doc.page_text, &self.marks.placed(), &ranges, color, "");
+        self.save(&change, "Highlighted");
+    }
+
+    /// Writes a note on the selection, or changes the one already there.
+    fn note(&mut self) {
+        let ranges = self.selected();
+        self.done_selecting();
+        if ranges.is_empty() {
+            return self.say("Nothing selected");
+        }
+        let existing = ranges.iter().flat_map(|(p, r)| self.marks.touching(*p, r)).find(|&i| self.marks.list[i].has_note());
+        self.mode = match existing {
+            Some(i) => Mode::Note { target: NoteTarget::Edit(self.marks.list[i].id.clone()), input: self.marks.list[i].body.clone() },
+            None => Mode::Note { target: NoteTarget::New(ranges), input: String::new() },
+        };
+    }
+
+    fn save_note(&mut self, target: NoteTarget, body: String) {
+        let Some(doc) = &self.doc else { return };
+        match target {
+            NoteTarget::New(ranges) => {
+                if body.trim().is_empty() {
+                    return self.say("Empty note: nothing saved");
+                }
+                let (change, _) = annotations::annotate(&doc.page_text, &self.marks.placed(), &ranges, &self.color.clone(), &body);
+                self.save(&change, "Note saved");
+            }
+            NoteTarget::Edit(id) => {
+                let Some(i) = self.marks.list.iter().position(|a| a.id == id) else { return };
+                let mut a = self.marks.list[i].clone();
+                a.body = body;
+                let page = self.marks.found.get(i).cloned().flatten().map(|f| f.page);
+                let done = if a.has_note() { "Note saved" } else { "Note removed: the highlight stays" };
+                self.save(&Change { removed: vec![], saved: vec![(a, page)] }, done);
+            }
+        }
+    }
+
+    /// Removes the annotations the selection touches.
+    fn remove(&mut self) {
+        let ranges = self.selected();
+        self.done_selecting();
+        let mut ids: Vec<String> = ranges.iter().flat_map(|(p, r)| self.marks.touching(*p, r)).map(|i| self.marks.list[i].id.clone()).collect();
+        ids.dedup();
+        if ids.is_empty() {
+            return self.say("No highlights there");
+        }
+        let n = ids.len();
+        self.save(&Change { removed: ids, saved: vec![] }, if n == 1 { "Removed" } else { "Removed them" });
+    }
+
+    fn recolor(&mut self, index: usize, color: &str) {
+        let Some(a) = self.marks.list.get(index) else { return };
+        let mut a = a.clone();
+        a.color = color.to_string();
+        self.color = color.to_string();
+        let page = self.marks.found.get(index).cloned().flatten().map(|f| f.page);
+        self.save(&Change { removed: vec![], saved: vec![(a, page)] }, "Color changed");
+    }
+
+    /// The first line of the view showing unit `unit` of page `page`.
+    fn line_of(&self, page: usize, unit: usize) -> Option<usize> {
+        let u = unit as u32;
+        self.line_text.iter().position(|t| t.is_some_and(|(p, lo, hi)| p as usize == page && lo <= u && u < hi.max(lo + 1)))
+    }
+
+    /// The text of an annotation as it reads now, with its spaces.
+    fn excerpt(&self, index: usize) -> String {
+        let a = &self.marks.list[index];
+        let Some(Some(f)) = self.marks.found.get(index) else { return format!("(not found) {}", a.anchor.text) };
+        let Some(first) = self.line_of(f.page, f.range.start) else { return a.anchor.text.clone() };
+        let mut out = String::new();
+        for line in first..self.view.lines.len() {
+            match self.line_text[line] {
+                None => continue,
+                Some((p, lo, _)) if p as usize != f.page || lo as usize >= f.range.end => break,
+                _ => {}
+            }
+            if out.chars().count() > 400 {
+                break;
+            }
+            // A new line: a space before what follows.
+            let mut gap = true;
+            for c in self.cells(line) {
+                let inside = match c.pos {
+                    marks::Pos::Unit(_, u) => f.range.contains(&(u as usize)),
+                    marks::Pos::Whole(s) => (s.start as usize) < f.range.end && f.range.start < s.end() as usize,
+                    marks::Pos::Gap => {
+                        gap = true;
+                        continue;
+                    }
+                    marks::Pos::None => continue,
+                };
+                if inside {
+                    if gap && !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push(c.ch);
+                }
+                gap = false;
+            }
+        }
+        if out.is_empty() { a.anchor.text.clone() } else { out }
+    }
+
+    fn open_marks(&mut self, select: Option<usize>) {
+        if self.marks.list.is_empty() {
+            return self.say("No highlights yet: press v to select some text");
+        }
+        let mut order: Vec<usize> = (0..self.marks.list.len()).collect();
+        order.sort_by_key(|&i| match self.marks.found.get(i).cloned().flatten() {
+            Some(f) => (0, f.page, f.range.start),
+            None => (1, 0, i),
+        });
+        let items: Vec<Item> = order.into_iter().map(|index| Item { index, excerpt: self.excerpt(index) }).collect();
+        let sel = select.and_then(|s| items.iter().position(|it| it.index == s)).unwrap_or_else(|| {
+            // The first one on screen or below.
+            let here = self.top;
+            items
+                .iter()
+                .position(|it| self.marks.found[it.index].as_ref().and_then(|f| self.line_of(f.page, f.range.start)).is_some_and(|l| l >= here))
+                .unwrap_or(0)
+        });
+        self.mode = Mode::Marks { sel, items };
+    }
+
+    fn jump_to(&mut self, index: usize) {
+        match self.marks.found.get(index).cloned().flatten().and_then(|f| self.line_of(f.page, f.range.start)) {
+            Some(l) => self.top = l.saturating_sub(self.page_rows() / 3).min(self.max_top()),
+            None => self.say("That text isn't in the document anymore"),
+        }
+    }
+
+    /// Asks to edit the source where the screen (or the selection) is.
+    fn edit_source(&mut self) {
+        let at = match self.sel {
+            Some(sel) => self.line_text.get(sel.cursor.line).cloned().flatten(),
+            None => (self.top..self.view.lines.len()).find_map(|l| self.line_text[l]),
+        };
+        let target = at.and_then(|(p, lo, _)| self.sources.locate(p as usize, lo));
+        self.edit = Some(target.unwrap_or((self.opts.file.clone(), 1)));
+    }
+
+    /// The spot under the mouse.
+    fn spot_at(&self, column: u16, row: u16) -> Option<Spot> {
+        let row = row as usize;
+        if row >= self.page_rows() {
+            return None;
+        }
+        let line = self.top + row;
+        let cells = self.cells(line);
+        if cells.is_empty() {
+            return None;
+        }
+        let col = (column as usize).saturating_sub(self.margin());
+        let i = cells.iter().rposition(|c| c.col <= col).unwrap_or(0);
+        // The whole word under the mouse.
+        let (start, end) = marks::words(&cells).into_iter().find(|w| w.0 <= i && i <= w.1).unwrap_or((i, i));
+        Some(Spot { line, start, end })
+    }
+
+    fn mouse(&mut self, m: MouseEvent) -> bool {
+        if !matches!(self.mode, Mode::Read | Mode::Select) {
+            return false;
+        }
+        match m.kind {
+            MouseEventKind::ScrollDown => self.scroll(3),
+            MouseEventKind::ScrollUp => self.scroll(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = self.spot_at(m.column, m.row);
+                if self.pressed.is_none() {
+                    self.done_selecting();
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(start) = self.pressed else { return false };
+                if m.row as usize + 1 >= self.page_rows() {
+                    self.scroll(1);
+                } else if m.row == 0 {
+                    self.scroll(-1);
+                }
+                if let Some(cursor) = self.spot_at(m.column, m.row.min(self.page_rows() as u16 - 1)) {
+                    self.sel = Some(Sel { anchor: Some(start), cursor });
+                    self.mode = Mode::Select;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(start) = self.pressed.take() else { return false };
+                let moved = self.sel.is_some_and(|s| s.cursor != start);
+                if !moved {
+                    // A click on a highlight opens it in the list.
+                    let cell = self.cells(start.line).get(start.start).map(|c| c.pos);
+                    let hit = cell.and_then(|pos| match pos {
+                        marks::Pos::Unit(p, u) => self.marks.touching(p as usize, &(u as usize..u as usize + 1)).last().copied(),
+                        marks::Pos::Whole(s) => self.marks.touching(s.page as usize, &(s.start as usize..s.end() as usize)).last().copied(),
+                        _ => None,
+                    });
+                    self.done_selecting();
+                    if let Some(i) = hit {
+                        self.open_marks(Some(i));
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     // ------------------------------------------------------------------ drawing
 
     fn draw(&mut self, out: &mut String) {
@@ -406,11 +947,19 @@ impl<'a> App<'a> {
         let rows = self.page_rows();
         let q: Option<Vec<char>> = self.search.as_deref().map(lower);
         let mut screen: Vec<Line> = Vec::with_capacity(rows);
+        let mut gutter: Vec<Option<Span>> = vec![None; rows];
         if self.doc.is_none() {
             screen = self.waiting();
         } else {
             for i in 0..rows {
-                let line = self.view.lines.get(self.top + i).cloned().unwrap_or_default();
+                let n = self.top + i;
+                let Some(line) = self.view.lines.get(n) else {
+                    screen.push(Vec::new());
+                    continue;
+                };
+                let selected = self.sel.and_then(|s| s.on(n));
+                let line = marks::decorate(line, &self.marks, selected, &self.theme);
+                gutter[i] = marks::margin(&self.view.lines[n], &self.marks, &self.theme);
                 screen.push(match &q {
                     Some(q) => highlight(&line, q),
                     None => line,
@@ -426,12 +975,41 @@ impl<'a> App<'a> {
                     self.errors.iter().flat_map(|e| render::wrap(&[Span::plain(e.clone())], w, 2)).collect();
                 overlay(&mut screen, &self.theme, "Compile errors", &lines, self.text_width())
             }
+            Mode::Note { target, input } => {
+                let w = self.text_width().saturating_sub(8).max(20);
+                let mut lines: Vec<Line> = Vec::new();
+                let about = match target {
+                    NoteTarget::Edit(id) => self.marks.list.iter().position(|a| &a.id == id).map(|i| self.excerpt(i)),
+                    NoteTarget::New(_) => None,
+                };
+                if let Some(t) = about {
+                    for l in render::wrap(&[Span::new(format!("“{}”", truncate(&t, 3 * w)), Style { dim: true, italic: true, ..Default::default() })], w, 0) {
+                        lines.push(l);
+                    }
+                    lines.push(Vec::new());
+                }
+                let text = format!("{input}▏");
+                for para in text.split('\n') {
+                    lines.extend(render::wrap(&[Span::plain(para.to_string())], w, 0));
+                }
+                lines.push(Vec::new());
+                lines.push(vec![Span::new("Return saves · Alt+Return new line · Esc cancels", Style { dim: true, ..Default::default() })]);
+                overlay(&mut screen, &self.theme, "Note", &lines, self.text_width());
+            }
+            Mode::Marks { sel, items } => self.overlay_marks(&mut screen, *sel, items),
             _ => {}
         }
         screen.resize(rows, Vec::new());
         for (i, line) in screen.iter().enumerate() {
             out.push_str(&format!("\x1b[{};1H", i + 1));
-            out.push_str(&pad);
+            match gutter.get(i).cloned().flatten().filter(|_| matches!(self.mode, Mode::Read | Mode::Select | Mode::Search(_))) {
+                Some(m) if pad.len() >= 2 => {
+                    out.push_str(&pad[..pad.len() - 2]);
+                    ansi::line(&[m], &self.theme, out);
+                    out.push(' ');
+                }
+                _ => out.push_str(&pad),
+            }
             ansi::line(line, &self.theme, out);
             out.push_str("\x1b[K");
         }
@@ -473,6 +1051,26 @@ impl<'a> App<'a> {
             left.push(Span::new(" Search: ", strong));
             left.push(Span::new(format!("{input}▏"), Style { bg: Some(bar), fg: Some(self.theme.fg), ..Default::default() }));
             right.push(Span::new("Return to search, Esc to cancel ", base.clone()));
+        } else if let (Mode::Select, Some(sel)) = (&self.mode, self.sel) {
+            let swatch = Style { bg: Some(bar), fg: Some(color_rgb(&self.color)), ..Default::default() };
+            left.push(Span::new(if sel.anchor.is_some() { " Selecting " } else { " Select " }, strong.clone()));
+            left.push(Span::new("●", swatch));
+            // The note under the cursor, if there is one.
+            let under = self.cells(sel.cursor.line).get(sel.cursor.start).map(|c| c.pos);
+            let note = under.and_then(|pos| match pos {
+                marks::Pos::Unit(p, u) => self.marks.touching(p as usize, &(u as usize..u as usize + 1)).into_iter().rev().find(|&i| self.marks.list[i].has_note()),
+                _ => None,
+            });
+            match note {
+                Some(i) => left.push(Span::new(format!("  {}", self.marks.list[i].body.replace('\n', " ")), base.clone())),
+                None if sel.anchor.is_none() => left.push(Span::new("  move to where it starts, then v", base.clone())),
+                None => {}
+            }
+            right.push(Span::new("   ⏎ highlight  ", base.clone()));
+            right.extend(palette(&self.color, &base, &strong));
+            right.push(Span::new(" n note  x remove  e edit  Esc ", base.clone()));
+        } else if let Mode::Note { .. } = &self.mode {
+            left.push(Span::new(" Note", strong));
         } else {
             let name = self.opts.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             left.push(Span::new(format!(" {name}"), strong));
@@ -481,10 +1079,13 @@ impl<'a> App<'a> {
                     left.push(Span::new(format!("   {note}"), base.clone()));
                 }
             }
+            if let Some(e) = &self.marks.error {
+                right.push(Span::new(format!("   {}", truncate(e, 40)), base.clone()));
+            }
             if !self.errors.is_empty() && self.doc.is_some() {
                 let red = Style { bg: Some(bar), fg: Some(self.theme.text(Rgb(220, 50, 47), Some(bar))), bold: true, ..Default::default() };
                 let n = self.errors.len();
-                let text = if n == 1 { "1 error, press e".to_string() } else { format!("{n} errors, press e") };
+                let text = if n == 1 { "1 error, press E".to_string() } else { format!("{n} errors, press E") };
                 right.push(Span::new(format!("   {text}"), red));
             }
             if let Some(doc) = &self.doc {
@@ -511,6 +1112,46 @@ impl<'a> App<'a> {
         line.push(Span::new(" ".repeat(self.cols.saturating_sub(used)), base));
         line.extend(right);
         line
+    }
+
+    fn overlay_marks(&self, screen: &mut [Line], sel: usize, items: &[Item]) {
+        let h = screen.len().saturating_sub(4).max(3);
+        let inner = self.text_width().saturating_sub(6).max(20);
+        // Each annotation takes one line, two with a note.
+        let mut lines: Vec<Line> = Vec::new();
+        let mut first_of: Vec<usize> = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            first_of.push(lines.len());
+            let a = &self.marks.list[it.index];
+            let chosen = i == sel;
+            let bg = chosen.then(|| mix(self.theme.panel(), self.theme.fg, 0.2));
+            let dot = Style { fg: Some(color_rgb(&a.color)), bg, ..Default::default() };
+            let text_st = Style { fg: Some(self.theme.fg), bg, bold: chosen, ..Default::default() };
+            let found = self.marks.found.get(it.index).is_some_and(Option::is_some);
+            let mut excerpt = it.excerpt.clone();
+            if width(&excerpt) > inner.saturating_sub(3) {
+                excerpt = truncate(&excerpt, inner.saturating_sub(4)) + "…";
+            }
+            let st = if found { text_st } else { Style { dim: true, ..text_st } };
+            lines.push(pad_line(vec![Span::new(if a.has_note() { "● " } else { "▍ " }, dot), Span::new(excerpt, st)], inner, bg));
+            if a.has_note() {
+                let body = a.body.replace('\n', " ");
+                let body = if width(&body) > inner.saturating_sub(3) { truncate(&body, inner.saturating_sub(4)) + "…" } else { body };
+                lines.push(pad_line(vec![Span::new(format!("  {body}"), Style { dim: true, italic: true, bg, ..Default::default() })], inner, bg));
+            }
+        }
+        let at = first_of.get(sel).copied().unwrap_or(0);
+        let start = at.saturating_sub(h / 2).min(lines.len().saturating_sub(h));
+        let mut shown: Vec<Line> = lines.into_iter().skip(start).take(h).collect();
+        shown.push(Vec::new());
+        let dim = Style { dim: true, ..Default::default() };
+        let mut keys = vec![Span::new("⏎ go to  n note  ", dim.clone())];
+        let current = items.get(sel).map(|it| self.marks.list[it.index].color.clone()).unwrap_or_default();
+        keys.extend(palette(&current, &dim, &Style { bold: true, ..Default::default() }));
+        keys.push(Span::new(" x remove  Esc close", dim));
+        shown.push(keys);
+        let title = format!("Highlights and notes ({})", items.len());
+        overlay(screen, &self.theme, &title, &shown, self.text_width());
     }
 
     fn overlay_outline(&self, screen: &mut [Line], sel: usize) {
@@ -581,11 +1222,14 @@ fn help_lines() -> Vec<Line> {
         ("] [  → ←", "next, previous heading"),
         ("} {", "next, previous page"),
         ("o", "table of contents"),
+        ("v", "select text to highlight or annotate"),
+        ("a", "highlights and notes"),
+        ("e", "edit the source at this point"),
         ("/  n N", "search, next, previous match"),
         ("w  + -", "text width"),
         ("t", "light or dark theme"),
         ("i", "show or hide images"),
-        ("e", "compile errors"),
+        ("E", "compile errors"),
         ("r", "recompile now"),
         ("q", "quit"),
     ];
@@ -594,11 +1238,27 @@ fn help_lines() -> Vec<Line> {
         lines.push(vec![Span::new(format!("{k:<12}"), Style { bold: true, ..Default::default() }), Span::plain(v)]);
     }
     lines.push(Vec::new());
+    lines.push(vec![Span::new("Selecting: ← → words, ↑ ↓ lines, v to start there,", Style { bold: true, ..Default::default() })]);
+    lines.push(vec![Span::plain("then ⏎ highlight, 1-6 color, n note, x remove.")]);
+    lines.push(vec![Span::plain("With the mouse: drag over text, click a highlight.")]);
+    lines.push(Vec::new());
+    lines.push(vec![Span::new("Highlights and notes are shared with Postilla.", Style { dim: true, ..Default::default() })]);
     lines.push(vec![Span::new("The document updates by itself when you save.", Style { dim: true, ..Default::default() })]);
     lines
 }
 
 /// A panel drawn over the text, centered.
+/// The color keys: each digit followed by a dot in its color, the current one in bold.
+fn palette(current: &str, base: &Style, strong: &Style) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for (i, name) in COLORS.iter().enumerate() {
+        let digit = if *name == current { strong } else { base };
+        spans.push(Span::new(format!("{}", i + 1), digit.clone()));
+        spans.push(Span::new("● ", Style { fg: Some(color_rgb(name)), dim: false, ..base.clone() }));
+    }
+    spans
+}
+
 fn overlay(screen: &mut [Line], theme: &Theme, title: &str, body: &[Line], w: usize) {
     let inner = body.iter().map(|l| line_width(l)).max().unwrap_or(0).max(width(title) + 4).min(w.saturating_sub(4)).max(10);
     let bg = theme.panel();
@@ -752,10 +1412,10 @@ pub fn run(opts: &Options) -> Result<(), String> {
     if let Some(bg) = bg {
         theme = theme.with_bg(bg);
     }
-    execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide).map_err(|e| e.to_string())?;
+    execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide, EnableMouseCapture).map_err(|e| e.to_string())?;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen, cursor::Show);
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, terminal::LeaveAlternateScreen, cursor::Show);
         let _ = terminal::disable_raw_mode();
         default_hook(info);
     }));
@@ -778,9 +1438,16 @@ pub fn run(opts: &Options) -> Result<(), String> {
         search: None,
         note: None,
         images: opts.images,
+        marks: Marks::new(&opts.file),
+        sources: SourceMap::default(),
+        color: "yellow".into(),
+        sel: None,
+        pressed: None,
+        edit: None,
+        line_text: Vec::new(),
     };
     let result = event_loop(&mut app, &updates, &reload);
-    let _ = execute!(stdout, terminal::LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(stdout, DisableMouseCapture, terminal::LeaveAlternateScreen, cursor::Show);
     let _ = terminal::disable_raw_mode();
     result
 }
@@ -790,13 +1457,18 @@ fn event_loop(app: &mut App, updates: &Receiver<Update>, reload: &Sender<()>) ->
     let mut buf = String::new();
     let mut dirty = true;
     let mut note_shown = false;
+    let mut checked = Instant::now();
     loop {
         while let Ok(u) = updates.try_recv() {
             app.compiles += 1;
             app.errors = u.errors;
             app.millis = u.millis;
+            if let Some(sources) = u.sources {
+                app.sources = sources;
+            }
             if let Some(doc) = u.doc {
                 let first = app.doc.is_none();
+                app.marks.resolve(&doc);
                 app.doc = Some(doc);
                 app.relayout();
                 if !first {
@@ -805,6 +1477,35 @@ fn event_loop(app: &mut App, updates: &Receiver<Update>, reload: &Sender<()>) ->
             } else if app.doc.is_some() {
                 app.say("Doesn’t compile: showing the last good version");
             }
+            dirty = true;
+        }
+        // Postilla (or another Lectern) changed the annotations.
+        if checked.elapsed() > Duration::from_millis(500) {
+            checked = Instant::now();
+            if app.marks.changed_on_disk() {
+                app.marks.reload();
+                if let Some(doc) = &app.doc {
+                    app.marks.resolve(doc);
+                }
+                if let Mode::Marks { sel, .. } = app.mode {
+                    let keep = sel;
+                    app.open_marks(None);
+                    if let Mode::Marks { sel, items } = &mut app.mode {
+                        *sel = keep.min(items.len().saturating_sub(1));
+                    }
+                }
+                app.say("Highlights updated");
+                dirty = true;
+            }
+        }
+        if let Some((file, line)) = app.edit.take() {
+            if let Err(e) = open_editor(&file, line) {
+                app.say(e);
+            }
+            let (c, r) = terminal::size().map(|(c, r)| (c as usize, r as usize)).unwrap_or((app.cols, app.rows));
+            app.cols = c;
+            app.rows = r;
+            app.relayout();
             dirty = true;
         }
         if let Some((_, at)) = &app.note {
@@ -833,6 +1534,11 @@ fn event_loop(app: &mut App, updates: &Receiver<Update>, reload: &Sender<()>) ->
                     dirty = true;
                 }
             },
+            Event::Mouse(m) => {
+                if app.mouse(m) {
+                    dirty = true;
+                }
+            }
             Event::Resize(c, r) => {
                 app.cols = c as usize;
                 app.rows = r as usize;
@@ -841,6 +1547,35 @@ fn event_loop(app: &mut App, updates: &Receiver<Update>, reload: &Sender<()>) ->
             }
             _ => {}
         }
+    }
+}
+
+/// Opens a file in the terminal editor at a line, and comes back.
+fn open_editor(file: &std::path::Path, line: u32) -> Result<(), String> {
+    let configured = std::env::var("VISUAL").ok().or_else(|| std::env::var("EDITOR").ok()).filter(|e| !e.trim().is_empty());
+    let command = configured.unwrap_or_else(|| {
+        let found = |name: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
+        if found("nano") { "nano".into() } else { "vi".into() }
+    });
+    let mut parts = command.split_whitespace();
+    let program = parts.next().ok_or("no editor")?.to_string();
+    let mut args: Vec<String> = parts.map(str::to_string).collect();
+    let name = std::path::Path::new(&program).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let path = file.to_string_lossy().to_string();
+    match name.as_str() {
+        "code" | "codium" | "cursor" | "code-insiders" => args.extend(["-g".to_string(), format!("{path}:{line}")]),
+        "hx" | "helix" | "zed" | "subl" => args.push(format!("{path}:{line}")),
+        _ => args.extend([format!("+{line}"), path]),
+    }
+    let mut stdout = std::io::stdout();
+    let _ = execute!(stdout, DisableMouseCapture, terminal::LeaveAlternateScreen, cursor::Show);
+    let _ = terminal::disable_raw_mode();
+    let status = std::process::Command::new(&program).args(&args).status();
+    let _ = terminal::enable_raw_mode();
+    let _ = execute!(stdout, terminal::EnterAlternateScreen, cursor::Hide, EnableMouseCapture);
+    match status {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("Couldn't open {program}: {e}")),
     }
 }
 

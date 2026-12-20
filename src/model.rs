@@ -23,18 +23,51 @@ pub struct Style {
     pub found: bool,
 }
 
+/// Where a span's text is in the text of its page (see `pagetext`), in
+/// UTF-16 units of the visible characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Src {
+    pub page: u32,
+    pub start: u32,
+    pub len: u32,
+    /// Its visible characters are those of the page text from `start`, one
+    /// by one. Otherwise (a formula, redrawn) the span as a whole stands for
+    /// the range.
+    pub exact: bool,
+}
+
+impl Src {
+    /// The same text after `before`, a leading part of the span's text.
+    pub fn after(self, before: &str) -> Src {
+        if !self.exact {
+            return self;
+        }
+        let n = crate::pagetext::visible_units(before) as u32;
+        Src { start: self.start + n, len: self.len.saturating_sub(n), ..self }
+    }
+
+    pub fn end(self) -> u32 {
+        self.start + self.len
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Span {
     pub text: String,
     pub style: Style,
+    pub src: Option<Src>,
 }
 
 impl Span {
     pub fn new(text: impl Into<String>, style: Style) -> Self {
-        Self { text: text.into(), style }
+        Self { text: text.into(), style, src: None }
     }
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { text: text.into(), style: Style::default() }
+        Self { text: text.into(), style: Style::default(), src: None }
+    }
+    pub fn with_src(mut self, src: Option<Src>) -> Self {
+        self.src = src;
+        self
     }
 }
 
@@ -96,4 +129,6 @@ pub struct Doc {
     pub pages: usize,
     /// Width of the page's text area, in points.
     pub text_width: f64,
+    /// The text of each page as annotations see it (see `pagetext`).
+    pub page_text: Vec<Vec<u16>>,
 }

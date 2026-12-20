@@ -1,5 +1,6 @@
 mod ansi;
 mod dump;
+mod marks;
 mod render;
 mod tui;
 mod world;
@@ -151,8 +152,11 @@ fn print_once(opts: &Options) -> i32 {
         opts.width
     };
     let r = render::Renderer { theme: &theme, text_width: doc.text_width, images: opts.images && !opts.plain }.doc(&doc, w);
+    let mut marks = marks::Marks::new(&opts.file);
+    marks.resolve(&doc);
     let mut s = String::new();
     for l in &r.lines {
+        let l = &marks::decorate(l, &marks, None, &theme);
         if opts.plain {
             ansi::plain(l, &mut s);
             let t = s.trim_end_matches(' ').len();
@@ -164,4 +168,32 @@ fn print_once(opts: &Options) -> i32 {
     }
     let _ = std::io::stdout().write_all(s.as_bytes());
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every piece of text on screen knows where it is in the page text, the
+    /// text Postilla reads from the PDF.
+    #[test]
+    fn text_on_screen_points_into_the_page_text() {
+        let file = std::fs::canonicalize("samples/showcase.typ").unwrap();
+        let mut world = world::LecternWorld::new(file.parent().unwrap(), &file).unwrap();
+        let doc = extract::extract(&world.compile().document.unwrap());
+        let theme = color::Theme::new(true, true, true);
+        for w in [40, 96] {
+            let r = render::Renderer { theme: &theme, text_width: doc.text_width, images: true }.doc(&doc, w);
+            let mut checked = 0;
+            for span in r.lines.iter().flatten() {
+                let Some(src) = span.src.filter(|s| s.exact) else { continue };
+                let visible: Vec<u16> = span.text.encode_utf16().filter(|u| !lectern::pagetext::IGNORED.contains(u)).collect();
+                let page = &doc.page_text[src.page as usize];
+                let at = src.start as usize;
+                assert_eq!(page.get(at..at + visible.len()), Some(&visible[..]), "{:?} at width {w}", span.text);
+                checked += 1;
+            }
+            assert!(checked > 100);
+        }
+    }
 }

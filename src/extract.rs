@@ -18,7 +18,8 @@ use typst::visualize::{Geometry, ImageKind, Paint};
 use typst_layout::PagedDocument;
 
 use crate::math;
-use crate::model::{Align, Block, Doc, Line, ListItem, Rgb, Span, Style, TableCell, TextKind};
+use crate::model::{Align, Block, Doc, Line, ListItem, Rgb, Span, Src, Style, TableCell, TextKind};
+use crate::pagetext::{PageText, visible_units};
 
 // ------------------------------------------------------------------ tree
 
@@ -63,6 +64,8 @@ struct Leaf {
     italic: bool,
     mono: bool,
     page: usize,
+    /// Its place in the page text.
+    src: Src,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +99,8 @@ struct Walker {
     /// Characters set at each text size (tenths of a point): the most used
     /// one is the body text.
     sizes: std::collections::HashMap<i64, usize>,
+    /// The text of each page, for annotations.
+    texts: Vec<PageText>,
 }
 
 impl Walker {
@@ -162,10 +167,12 @@ impl Walker {
                     }
                 }
                 FrameItem::Text(text) => {
+                    let start = self.texts[page].text(&text.text, p.y.to_pt(), text.size.to_pt());
                     if self.inside(|k| matches!(k, Kind::Artifact)) {
                         continue;
                     }
-                    let leaf = leaf(text, p, page);
+                    let src = Src { page: page as u32, start: start as u32, len: visible_units(&text.text) as u32, exact: true };
+                    let leaf = leaf(text, p, page, src);
                     if !self.inside(|k| matches!(k, Kind::Equation { .. })) && page < self.extents.len() {
                         let e = &mut self.extents[page];
                         e.0 = e.0.min(leaf.x);
@@ -192,6 +199,7 @@ impl Walker {
                     }
                 }
                 FrameItem::Image(image, size, _) => {
+                    self.texts[page].image();
                     if self.inside(|k| matches!(k, Kind::Artifact)) {
                         continue;
                     }
@@ -296,7 +304,7 @@ fn text_color(paint: &Paint) -> Option<Rgb> {
     if max < 60 && max - min < 25 { None } else { Some(c) }
 }
 
-fn leaf(text: &TextItem, p: Point, page: usize) -> Leaf {
+fn leaf(text: &TextItem, p: Point, page: usize, src: Src) -> Leaf {
     let info = text.font.font().info();
     Leaf {
         text: text.text.to_string(),
@@ -309,6 +317,7 @@ fn leaf(text: &TextItem, p: Point, page: usize) -> Leaf {
         italic: info.variant.style != FontStyle::Normal,
         mono: info.flags.contains(typst::text::FontFlags::MONOSPACE) || info.family.to_lowercase().contains("mono"),
         page,
+        src,
     }
 }
 
@@ -383,6 +392,7 @@ pub fn extract(doc: &PagedDocument) -> Doc {
         stack: vec![],
         extents: vec![(f64::MAX, f64::MIN); pages.len()],
         sizes: Default::default(),
+        texts: vec![PageText::default(); pages.len()],
     };
     for (i, page) in pages.iter().enumerate() {
         if i > 0 {
@@ -405,7 +415,8 @@ pub fn extract(doc: &PagedDocument) -> Doc {
     let body_size = w.sizes.iter().max_by_key(|(_, n)| **n).map_or(11.0, |(s, _)| *s as f64 / 10.0);
     let cx = Ctx { nodes: &w.nodes, extents: &w.extents, body_size };
     let blocks = cx.blocks(0, None);
-    Doc { blocks, pages: pages.len(), text_width: if text_width > 0.0 { text_width } else { 450.0 } }
+    let page_text = w.texts.into_iter().map(|t| t.units).collect();
+    Doc { blocks, pages: pages.len(), text_width: if text_width > 0.0 { text_width } else { 450.0 }, page_text }
 }
 
 struct Ctx<'a> {
@@ -574,7 +585,7 @@ impl<'a> Ctx<'a> {
         } else if st.sub {
             text = math::subscript(&text).unwrap_or_else(|| format!("_{text}"));
         }
-        Piece { spans: vec![Span::new(text, style)], x: leaf.x, y: leaf.y, width: leaf.width, size: leaf.size, page: leaf.page, atomic: false, formula: None }
+        Piece { spans: vec![Span::new(text, style).with_src(Some(leaf.src))], x: leaf.x, y: leaf.y, width: leaf.width, size: leaf.size, page: leaf.page, atomic: false, formula: None }
     }
 
     /// Inline content: text, emphasis, links, inline formulas.
@@ -595,8 +606,10 @@ impl<'a> Ctx<'a> {
                     let x0 = leaves.iter().map(|l| l.x).fold(f64::MAX, f64::min);
                     let x1 = leaves.iter().map(|l| l.x + l.width).fold(f64::MIN, f64::max);
                     let mut spans = math::inline(body);
+                    let src = whole(&leaves);
                     for s in &mut spans {
                         s.style.bold |= st.bold;
+                        s.src = src;
                     }
                     pending.push(Piece { spans, x: x0, y: first.y, width: x1 - x0, size: first.size, page: first.page, atomic: true, formula: Some(body.clone()) });
                 }
@@ -659,7 +672,8 @@ impl<'a> Ctx<'a> {
                         t.starts_with('(') && t.ends_with(')') && t.len() <= 12
                     })
                     .map(|l| l.text.trim().to_string());
-                out.push(Block::Math { rows, baseline, number, linear: math::inline(&body) });
+                let src = whole(&self.leaves(id));
+                out.push(Block::Math { rows: with_src(rows, src), baseline, number, linear: with_src(vec![math::inline(&body)], src).remove(0) });
             }
             Kind::List => out.push(self.list(id)),
             Kind::Table | Kind::Grid => {
@@ -750,7 +764,7 @@ impl<'a> Ctx<'a> {
         while i < markers.len() {
             let label = markers[i];
             let body = markers.get(i + 1).copied();
-            let marker: Line = self.leaves(label).iter().map(|l| Span::new(l.text.clone(), Style { fg: l.color, bold: l.bold, ..Default::default() })).collect();
+            let marker: Line = self.leaves(label).iter().map(|l| Span::new(l.text.clone(), Style { fg: l.color, bold: l.bold, ..Default::default() }).with_src(Some(l.src))).collect();
             let blocks = body.map(|b| self.blocks(b, None)).unwrap_or_default();
             items.push(ListItem { marker, blocks });
             i += 2;
@@ -797,7 +811,7 @@ impl<'a> Ctx<'a> {
         for n in line_nodes {
             let mut line: Line = Vec::new();
             for l in self.leaves(n) {
-                line.push(Span::new(l.text.clone(), Style { fg: l.color, bold: l.bold, italic: l.italic, mono: true, ..Default::default() }));
+                line.push(Span::new(l.text.clone(), Style { fg: l.color, bold: l.bold, italic: l.italic, mono: true, ..Default::default() }).with_src(Some(l.src)));
             }
             lines.push(line);
         }
@@ -833,8 +847,9 @@ impl<'a> Ctx<'a> {
                 && g.iter().all(|p| p.formula.is_some() || p.spans.iter().all(|s| s.text.trim().is_empty()));
             if only_formula && align == Align::Center {
                 let body = formulas[0].formula.as_ref().unwrap();
+                let src = formulas[0].spans.iter().find_map(|s| s.src);
                 let (rows, baseline) = math::display(body);
-                out.push(Block::Math { rows, baseline, number: None, linear: math::inline(body) });
+                out.push(Block::Math { rows: with_src(rows, src), baseline, number: None, linear: with_src(vec![math::inline(body)], src).remove(0) });
                 continue;
             }
             let lines = self.lines(&g, bounds, align);
@@ -968,6 +983,24 @@ impl<'a> Ctx<'a> {
 }
 
 /// Width of the first word of a piece, in points (estimated from its share of characters).
+/// The range of the page text a group of pieces of text covers, as a whole.
+fn whole(leaves: &[&Leaf]) -> Option<Src> {
+    let first = leaves.first()?;
+    let on_page = leaves.iter().filter(|l| l.page == first.page);
+    let start = on_page.clone().map(|l| l.src.start).min()?;
+    let end = on_page.map(|l| l.src.end()).max()?;
+    Some(Src { page: first.src.page, start, len: end - start, exact: false })
+}
+
+fn with_src(mut rows: Vec<Line>, src: Option<Src>) -> Vec<Line> {
+    for s in rows.iter_mut().flatten() {
+        if !s.text.trim().is_empty() {
+            s.src = src;
+        }
+    }
+    rows
+}
+
 fn first_word_width(p: &Piece) -> f64 {
     if p.atomic {
         return p.width;

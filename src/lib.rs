@@ -2,11 +2,15 @@
 //! text (paragraphs, headings, lists, tables, boxes, code, formulas laid out
 //! in two dimensions), independent of any screen.
 
+pub mod anchor;
 pub mod color;
 pub mod extract;
 mod math;
 pub mod model;
+pub mod pagetext;
 
+#[cfg(feature = "json")]
+pub mod annotations;
 #[cfg(feature = "json")]
 pub mod json;
 
